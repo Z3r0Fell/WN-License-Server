@@ -149,15 +149,37 @@ def get_int(key: str, default: int = 0) -> int:
         return default
 
 
-async def refresh_cache() -> None:
-    """Reload all editable settings from MongoDB into the cache."""
+async def refresh_cache(quiet: bool = False) -> None:
+    """Reload all editable settings from MongoDB into the cache.
+
+    Builds the new map first and swaps it in, so readers never see a half-empty cache."""
     async with _lock:
-        _cache.clear()
+        fresh: dict[str, str] = {}
         async for doc in db.settings.find({}, {"_id": 0}):
             key = doc.get("key")
             if key in EDITABLE_KEYS:
-                _cache[key] = _norm(doc.get("value"))
-        logger.info(f"runtime_settings cache loaded: {len(_cache)} key(s)")
+                fresh[key] = _norm(doc.get("value"))
+        _cache.clear()
+        _cache.update(fresh)
+        if not quiet:
+            logger.info(f"runtime_settings cache loaded: {len(_cache)} key(s)")
+
+
+REFRESH_SECONDS = 15
+
+
+async def refresh_loop(interval: float = REFRESH_SECONDS) -> None:
+    """Keep every worker's cache in step with MongoDB.
+
+    The server runs several uvicorn workers, each with its own cache; a save in the admin
+    UI only refreshed the worker that handled it, so e.g. a new Stripe webhook secret was
+    seen by only some requests until a restart."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await refresh_cache(quiet=True)
+        except Exception as e:  # noqa: BLE001 - never let the loop die
+            logger.warning(f"runtime_settings refresh failed: {e}")
 
 
 async def set_many(updates: dict[str, str], actor_email: str | None = None) -> None:

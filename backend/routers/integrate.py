@@ -1,6 +1,7 @@
 """Server-to-server integrator endpoints (used by your product/app).
 Protected by X-API-Key. Rate limited."""
 import hashlib
+import time
 import uuid
 from typing import Optional
 
@@ -140,6 +141,8 @@ async def activate(body: ActivateIn, request: Request, api_key=Depends(get_api_k
         "domain": body.domain,
         "device_name": body.device_name or (body.hardware_id or body.domain or "unknown device"),
         "status": "active",
+        # Monotonic claim order used to settle concurrent activations (see below).
+        "claimed_at_ns": time.time_ns(),
         "created_at": now_iso(),
         "last_seen_at": now_iso(),
         "first_ip": _client_ip(request),
@@ -160,13 +163,18 @@ async def activate(body: ActivateIn, request: Request, api_key=Depends(get_api_k
     )
     if not res:
         await db.activations.insert_one(doc)
-    # Concurrent activations can both pass the pre-check: verify after the
-    # write and roll ours back if we pushed the license over its seat cap.
+    # Concurrent activations can all pass the pre-check. Settle it deterministically: the
+    # earliest claims (claim time, then id) up to the seat count keep their seat and the
+    # rest roll back. Previously every racer saw "over the cap" and rolled itself back,
+    # so a burst could leave the buyer with no activation at all.
     if await db.activations.count_documents(active_q) > lic["seats"]:
-        await db.activations.update_one(
-            {"id": aid}, {"$set": {"status": "deactivated", "deactivated_at": now_iso(),
-                                   "deactivated_reason": "seat_limit_race"}})
-        raise HTTPException(403, seat_msg)
+        winners = await db.activations.find(active_q, {"_id": 0, "id": 1}) \
+            .sort([("claimed_at_ns", 1), ("id", 1)]).limit(lic["seats"]).to_list(lic["seats"])
+        if aid not in {w["id"] for w in winners}:
+            await db.activations.update_one(
+                {"id": aid}, {"$set": {"status": "deactivated", "deactivated_at": now_iso(),
+                                       "deactivated_reason": "seat_limit_race"}})
+            raise HTTPException(403, seat_msg)
     token = issue_activation_token(lic["id"], fp, aid)
     await audit_log("integrator", api_key.get("id"), api_key.get("name"),
                     "activation.create", "activation", aid,

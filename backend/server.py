@@ -1,4 +1,5 @@
 """WatchNexus Licensing Server - FastAPI entrypoint."""
+import asyncio
 import hashlib
 import logging
 import os
@@ -302,11 +303,16 @@ async def on_startup():
             except DuplicateKeyError:
                 pass
             logger.info("Seeded demo license under product '%s'", product["slug"])
+    # Each worker re-reads admin-edited settings periodically (see runtime_settings).
+    app.state.settings_refresh = asyncio.create_task(runtime_settings.refresh_loop())
     logger.info("WatchNexus Licensing Server ready")
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    task = getattr(app.state, "settings_refresh", None)
+    if task:
+        task.cancel()
     from db import client
     client.close()
 
