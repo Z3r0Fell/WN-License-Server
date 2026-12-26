@@ -83,11 +83,14 @@ async def orders_plans():
             "seats": info["seats"],
             "one_time": True,
         })
+    import paypal
     return {
         "plans": out,
         "payment_email": _payment_email(),
         "payment_methods": runtime_settings.get(
             "CHECKOUT_PAYMENT_METHODS", "Interac e-Transfer (Canada) or PayPal"),
+        "stripe_enabled": runtime_settings.get("STRIPE_SECRET_KEY").startswith(("sk_", "rk_")),
+        "paypal_enabled": paypal.enabled(),
     }
 
 
@@ -206,6 +209,80 @@ async def order_stripe_checkout(ref: str, request: Request):
                     severity="info", ip=_client_ip(request))
     return {"url": sess["url"], "session_id": sess["id"]}
 
+
+
+# ── PayPal Checkout (instant serial; manual PayPal-to-email stays as fallback) ──
+
+async def _pending_order(ref: str) -> dict:
+    order = await db.orders.find_one({"reference": ref.strip().upper()}, {"_id": 0})
+    if not order:
+        raise HTTPException(404, "Order not found")
+    return order
+
+
+@router.post("/orders/{ref}/paypal-checkout")
+async def order_paypal_checkout(ref: str, request: Request):
+    """Create a PayPal order and return the URL where the buyer approves it."""
+    import paypal
+    if not paypal.enabled():
+        raise HTTPException(503, "PayPal checkout is not configured yet")
+    order = await _pending_order(ref)
+    if order["status"] != "pending_payment":
+        raise HTTPException(400, f"Order is {order['status']} - cannot pay for it")
+    public_url = (runtime_settings.get("APP_PUBLIC_URL") or "https://licenses.watchnexus.ca").rstrip("/")
+    try:
+        pp = await paypal.create_order(
+            order,
+            return_url=f"{public_url}/checkout?ref={order['reference']}&paypal=return",
+            cancel_url=f"{public_url}/checkout?ref={order['reference']}&paypal=cancel")
+    except paypal.PayPalError as e:
+        raise HTTPException(502 if e.status != 503 else 503, f"PayPal: {e}")
+    await db.orders.update_one({"id": order["id"]}, {"$set": {
+        "paypal_order_id": pp["id"], "payment_provider": "paypal", "updated_at": now_iso()}})
+    await audit_log("system", None, order["email"], "order.paypal_checkout", "order", order["id"],
+                    meta={"reference": order["reference"], "paypal_order": pp["id"]},
+                    severity="info", ip=_client_ip(request))
+    return {"url": pp["approve_url"], "paypal_order_id": pp["id"]}
+
+
+async def fulfill_paypal(order: dict, pp_order: dict, actor: str) -> dict:
+    """Verify a captured PayPal order against our order and fulfil it (shared with the webhook)."""
+    import paypal
+    cap = paypal.completed_capture(pp_order)
+    if not cap:
+        raise HTTPException(402, f"PayPal payment is not completed (status {pp_order.get('status')})")
+    if (cap.get("reference") or "").upper() != order["reference"]:
+        raise HTTPException(400, "PayPal payment does not belong to this order")
+    if not paypal.amount_matches(cap, order):
+        raise HTTPException(400, f"PayPal amount mismatch: paid {cap.get('amount')} {cap.get('currency')}")
+    await db.orders.update_one({"id": order["id"]}, {"$set": {"paypal_capture_id": cap.get("capture_id")}})
+    return await _fulfill_order(
+        order, notes=f"Paid via PayPal (order {order['reference']}, capture {cap.get('capture_id')})",
+        actor_email=actor)
+
+
+@router.post("/orders/{ref}/paypal-capture")
+async def order_paypal_capture(ref: str, request: Request):
+    """Called when the buyer returns from PayPal: capture the payment and issue the serial."""
+    import paypal
+    order = await _pending_order(ref)
+    if order["status"] in ("paid", "fulfilling"):
+        return {"status": order["status"], "reference": order["reference"]}
+    if order["status"] != "pending_payment" or not order.get("paypal_order_id"):
+        raise HTTPException(400, "No PayPal payment is in progress for this order")
+    try:
+        pp_order = await paypal.capture_order(order["paypal_order_id"])
+    except paypal.PayPalError as e:
+        if e.issue in ("ORDER_NOT_APPROVED", "PAYER_ACTION_REQUIRED"):
+            raise HTTPException(409, "Payment was not approved on PayPal yet")
+        if e.issue == "INSTRUMENT_DECLINED":
+            raise HTTPException(402, "PayPal declined the payment method. Please try again on PayPal.")
+        raise HTTPException(502, f"PayPal: {e}")
+    fulfilled = await fulfill_paypal(order, pp_order, "paypal:checkout")
+    await audit_log("system", None, order["email"], "order.paypal_capture", "order", order["id"],
+                    meta={"reference": order["reference"], "license_id": fulfilled.get("license_id")},
+                    severity="info", ip=_client_ip(request))
+    return {"status": fulfilled.get("status"), "reference": order["reference"]}
 
 
 # ── Admin: list + fulfill (mark paid -> issue serial + email) ────────────────

@@ -397,3 +397,53 @@ async def stripe(request: Request):
     await _store_event("stripe", event_type, "processed", body, payload,
                        provider_event_id=provider_event_id, license_id=license_id)
     return {"ok": True, "license_id": license_id, "subscription_id": subscription_id}
+
+
+# ---------------- PayPal ----------------
+@router.post("/paypal")
+async def paypal_webhook(request: Request):
+    """Completes PayPal orders even when the buyer never returns to /checkout.
+    Deliveries are verified with PayPal (verify-webhook-signature) before use."""
+    import paypal
+    from routers.orders import fulfill_paypal
+    body = await request.body()
+    try:
+        payload = json.loads(body)
+    except Exception as e:
+        await _store_event("paypal", "unknown", "parse_error", body, None, error=str(e))
+        raise HTTPException(400, "Invalid JSON")
+    event_type = payload.get("event_type", "unknown")
+    event_id = payload.get("id")
+    if not await paypal.verify_webhook(request.headers, payload):
+        await _store_event("paypal", event_type, "signature_invalid", body, None,
+                           error="verification failed or PAYPAL_WEBHOOK_ID not set")
+        raise HTTPException(401, "Invalid signature")
+    if await _is_duplicate("paypal", event_id):
+        return {"ok": True, "duplicate": True}
+    resource = payload.get("resource") or {}
+    if event_type == "CHECKOUT.ORDER.APPROVED":
+        pp_order_id = resource.get("id")
+    elif event_type == "PAYMENT.CAPTURE.COMPLETED":
+        pp_order_id = ((resource.get("supplementary_data") or {}).get("related_ids") or {}).get("order_id")
+    else:
+        await _store_event("paypal", event_type, "ignored", body, payload, provider_event_id=event_id)
+        return {"ok": True, "ignored": True}
+    order = await db.orders.find_one({"paypal_order_id": pp_order_id}, {"_id": 0}) if pp_order_id else None
+    if not order:
+        await _store_event("paypal", event_type, "error", body, payload, provider_event_id=event_id,
+                           error=f"no order for PayPal order {pp_order_id}")
+        return {"ok": False, "error": "order not found"}
+    license_id = order.get("license_id")
+    if order["status"] == "pending_payment":
+        try:
+            pp_order = await (paypal.capture_order(pp_order_id) if event_type == "CHECKOUT.ORDER.APPROVED"
+                              else paypal.get_order(pp_order_id))
+            fulfilled = await fulfill_paypal(order, pp_order, "paypal:webhook")
+            license_id = fulfilled.get("license_id")
+        except (HTTPException, paypal.PayPalError) as e:
+            await _store_event("paypal", event_type, "error", body, payload, provider_event_id=event_id,
+                               error=str(getattr(e, "detail", e)))
+            return {"ok": False, "error": str(getattr(e, "detail", e))}
+    await _store_event("paypal", event_type, "processed", body, payload,
+                       provider_event_id=event_id, license_id=license_id)
+    return {"ok": True, "license_id": license_id}

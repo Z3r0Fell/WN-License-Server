@@ -21,6 +21,10 @@ const CATEGORY_META = {
               description: 'Public URLs and brand name used in customer-facing emails and links.' },
   security: { icon: ShieldCheck, label: 'Security',
               description: 'Restrict admin login by IP address. Leave the allowlist blank during initial setup.' },
+  stripe:   { icon: CreditCard, label: 'Stripe',
+              description: 'Card payments. Keys from Stripe Dashboard → Developers → API keys. The webhook signing secret goes under Webhooks.' },
+  paypal:   { icon: CreditCard, label: 'PayPal',
+              description: 'PayPal checkout (instant serial). Create a REST app at developer.paypal.com; use sandbox credentials with mode “sandbox” first, then live credentials with mode “live”.' },
   checkout: { icon: CreditCard, label: 'Checkout',
               description: 'Buyers pay the address below (e-transfer / PayPal) and you confirm in Admin \u2192 Orders. Prices shown on the checkout page.' },
 };

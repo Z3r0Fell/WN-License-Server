@@ -69,7 +69,7 @@ export default function Checkout() {
   const planParam = (params.get('plan') || '').toLowerCase();
   const [catalog, setCatalog] = useState({ plans: [], payment_email: '', payment_methods: '' });
   const [selected, setSelected] = useState(planParam === 'pro' || planParam === 'ultra' ? planParam : null);
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(params.get('email') || '');
   const [buyerName, setBuyerName] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -78,12 +78,64 @@ export default function Checkout() {
   const [lookup, setLookup] = useState(null);
   const [lookupLoading, setLookupLoading] = useState(false);
   const [stripeLoading, setStripeLoading] = useState(false);
+  const [paypalLoading, setPaypalLoading] = useState(false);
+  const [notice, setNotice] = useState('');
 
   useEffect(() => {
     publicApi.get('/orders/plans')
       .then((r) => setCatalog(r.data))
       .catch(() => setCatalog({ plans: [], payment_email: '', payment_methods: '' }));
   }, []);
+
+  // Returning from Stripe (?ref=..&status=paid) or PayPal (?ref=..&paypal=return|cancel):
+  // show the order and, once paid, the serial. PayPal payments are captured here.
+  const returnRef = params.get('ref');
+  const paypalReturn = params.get('paypal');
+  const stripeReturn = params.get('status');
+  useEffect(() => {
+    if (!returnRef) return undefined;
+    let cancelled = false;
+    let timer;
+    const load = async (attempt = 0) => {
+      try {
+        const r = await publicApi.get(`/orders/${encodeURIComponent(returnRef)}`);
+        if (cancelled) return;
+        setOrder(r.data);
+        // Stripe confirms by webhook a moment after the redirect: poll briefly.
+        if (stripeReturn === 'paid' && r.data.status !== 'paid' && attempt < 15) {
+          setNotice('Payment received — issuing your serial…');
+          timer = setTimeout(() => load(attempt + 1), 2000);
+        } else if (r.data.status === 'paid') {
+          setNotice('');
+        } else if (stripeReturn === 'paid') {
+          setNotice('We’re still waiting for Stripe to confirm. Your serial will be emailed as soon as it does.');
+        }
+      } catch {
+        if (!cancelled) setError('We could not find that order.');
+      }
+    };
+    const run = async () => {
+      if (paypalReturn === 'return') {
+        setNotice('Confirming your PayPal payment…');
+        try {
+          await publicApi.post(`/orders/${encodeURIComponent(returnRef)}/paypal-capture`);
+          setNotice('');
+        } catch (e) {
+          if (!cancelled) {
+            setNotice('');
+            setError(e?.response?.data?.detail || 'We could not confirm the PayPal payment. If you were charged, contact us with your order reference.');
+          }
+        }
+      } else if (paypalReturn === 'cancel') {
+        setNotice('PayPal payment was cancelled. You can try again or choose another way to pay.');
+      } else if (stripeReturn === 'canceled') {
+        setNotice('Card payment was cancelled. You can try again or choose another way to pay.');
+      }
+      load();
+    };
+    run();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [returnRef, paypalReturn, stripeReturn]);
 
   useEffect(() => {
     if (planParam === 'pro' || planParam === 'ultra') setSelected(planParam);
@@ -157,6 +209,27 @@ export default function Checkout() {
       setStripeLoading(false);
     }
   };
+
+  const payWithPaypal = async () => {
+    if (!order) return;
+    setPaypalLoading(true);
+    setError('');
+    try {
+      const r = await publicApi.post(`/orders/${encodeURIComponent(order.reference)}/paypal-checkout`);
+      if (r.data && r.data.url) {
+        window.location.href = r.data.url;
+      } else {
+        setError('PayPal did not return a payment link. Please try again or pay manually.');
+        setPaypalLoading(false);
+      }
+    } catch (e) {
+      setError(e?.response?.data?.detail || 'Could not start PayPal checkout. Please pay manually below.');
+      setPaypalLoading(false);
+    }
+  };
+
+  const paymentEmail = order?.payment_email || catalog.payment_email;
+  const isPaid = order?.status === 'paid';
 
   const statusLabel = (s) => {
     const map = {
@@ -239,7 +312,7 @@ export default function Checkout() {
                   Place order
                 </Button>
                 <p className="text-[11px] text-muted-foreground flex items-center justify-center gap-1">
-                  <Lock className="h-3 w-3" /> Pay by card with Stripe, or later by e-transfer or PayPal.
+                  <Lock className="h-3 w-3" /> Pay by card or PayPal on the next step — or by e-transfer.
                 </p>
               </CardContent>
             </Card>
@@ -248,13 +321,37 @@ export default function Checkout() {
           <Card className="border-emerald-500/30" data-testid="checkout-confirmation">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-emerald-400">
-                <BadgeCheck className="h-5 w-5" /> Order received
+                <BadgeCheck className="h-5 w-5" /> {isPaid ? 'Payment complete' : 'Order received'}
               </CardTitle>
               <CardDescription>
-                Keep your order reference handy — include it with your payment so we can match it up.
+                {isPaid
+                  ? 'Thank you! Your serial is below and has been emailed to you.'
+                  : 'Keep your order reference handy — include it with your payment so we can match it up.'}
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              {notice && (
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200 flex items-center gap-2" data-testid="checkout-notice">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" /> {notice}
+                </div>
+              )}
+              {error && (
+                <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300" data-testid="checkout-error">
+                  {error}
+                </div>
+              )}
+              {isPaid && order.license_key && (
+                <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4" data-testid="checkout-serial">
+                  <div className="text-xs text-muted-foreground">Your WatchNexus serial</div>
+                  <button type="button" onClick={() => navigator.clipboard?.writeText(order.license_key)}
+                    className="mt-1 font-mono text-lg text-emerald-300 flex items-center gap-2 hover:underline">
+                    {order.license_key} <Copy className="h-4 w-4" />
+                  </button>
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    In WatchNexus open <b>Settings → Activation</b>, paste the serial and press Activate.
+                  </p>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <div className="rounded-lg border border-border bg-muted/20 p-3">
                   <div className="text-[11px] text-muted-foreground uppercase tracking-wider">Plan</div>
@@ -281,6 +378,7 @@ export default function Checkout() {
                 </div>
               </div>
 
+              {!isPaid && catalog.stripe_enabled !== false && (
               <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-4">
                 <div className="flex items-center gap-2 text-sm font-semibold">
                   <Zap className="h-4 w-4 text-indigo-400" /> Pay by card — instant serial
@@ -299,15 +397,37 @@ export default function Checkout() {
                   Pay with card
                 </Button>
               </div>
+              )}
 
+              {!isPaid && catalog.paypal_enabled && (
+                <div className="rounded-xl border border-sky-500/25 bg-sky-500/5 p-4" data-testid="checkout-paypal-box">
+                  <div className="flex items-center gap-2 text-sm font-semibold">
+                    <Zap className="h-4 w-4 text-sky-400" /> Pay with PayPal — instant serial
+                  </div>
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    Pay <b>CAD {fmtPrice(order.price_cad)}</b> with your PayPal balance, bank or card. Your serial is issued as soon as PayPal confirms.
+                  </p>
+                  <Button
+                    className="mt-3 w-full bg-[#ffc439] hover:bg-[#f2ba36] text-[#111] font-semibold"
+                    onClick={payWithPaypal}
+                    disabled={paypalLoading}
+                    data-testid="checkout-pay-paypal"
+                  >
+                    {paypalLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                    Pay with PayPal
+                  </Button>
+                </div>
+              )}
+
+              {!isPaid && (
               <div className="rounded-xl border border-amber-500/25 bg-amber-500/5 p-4">
                 <div className="flex items-center gap-2 text-sm font-semibold">
                   <CreditCard className="h-4 w-4 text-amber-400" /> Or pay manually
                 </div>
                 <p className="mt-2 text-sm">
                   Send <b>CAD {fmtPrice(order.price_cad)}</b> to{' '}
-                  <a href={`mailto:${order.payment_email}`} className="text-emerald-300 hover:underline font-medium">{order.payment_email}</a>{' '}
-                  via {order.payment_methods || 'e-transfer or PayPal'}.
+                  <a href={`mailto:${paymentEmail}`} className="text-emerald-300 hover:underline font-medium">{paymentEmail}</a>{' '}
+                  by Interac e-Transfer or PayPal (send to this address).
                 </p>
                 {order.payment_instructions && (
                   <p className="mt-2 text-xs text-muted-foreground">{order.payment_instructions}</p>
@@ -317,6 +437,7 @@ export default function Checkout() {
                   Include your reference <span className="font-mono text-foreground">{order.reference}</span> in the payment message.
                 </div>
               </div>
+              )}
 
               <div className="rounded-lg border border-border bg-muted/10 p-3 flex flex-col sm:flex-row sm:items-center gap-2">
                 <div className="relative flex-1">
